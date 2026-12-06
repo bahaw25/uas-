@@ -166,24 +166,35 @@ export const dbService = {
       return newOrder;
     }
 
-    const { data: createdOrder, error: ordErr } = await supabase
+    const payloadToInsert = {
+      order_code: code,
+      customer_name: orderPayload.customer_name,
+      customer_phone: orderPayload.customer_phone,
+      shipping_address: orderPayload.shipping_address || '',
+      channel: orderPayload.channel || 'POS Kasir',
+      status: orderPayload.status || 'Diproses',
+      discount: orderPayload.discount || 0,
+      shipping_cost: orderPayload.shipping_cost || 0,
+      total_amount: orderPayload.total_amount,
+      notes: orderPayload.notes || ''
+    };
+    if (orderPayload.user_id) {
+      payloadToInsert.user_id = orderPayload.user_id;
+    }
+
+    let { data: createdOrder, error: ordErr } = await supabase
       .from('orders')
-      .insert([
-        {
-          order_code: code,
-          customer_name: orderPayload.customer_name,
-          customer_phone: orderPayload.customer_phone,
-          shipping_address: orderPayload.shipping_address || '',
-          channel: orderPayload.channel || 'POS Kasir',
-          status: orderPayload.status || 'Diproses',
-          discount: orderPayload.discount || 0,
-          shipping_cost: orderPayload.shipping_cost || 0,
-          total_amount: orderPayload.total_amount,
-          notes: orderPayload.notes || ''
-        }
-      ])
+      .insert([payloadToInsert])
       .select()
       .single();
+
+    // Kompatibilitas mundur jika kolom user_id belum ditambahkan di tabel orders
+    if (ordErr && payloadToInsert.user_id && (ordErr.message || '').toLowerCase().includes('user_id')) {
+      delete payloadToInsert.user_id;
+      const retry = await supabase.from('orders').insert([payloadToInsert]).select().single();
+      createdOrder = retry.data;
+      ordErr = retry.error;
+    }
 
     if (ordErr) throw ordErr;
 
@@ -273,9 +284,13 @@ export const dbService = {
       writeLocal(db);
       return;
     }
-    const { error } = await supabase
-      .from('rma_claims')
-      .insert([{ ...payload, rma_code: rmaCode }]);
+    const rmaPayload = { ...payload, rma_code: rmaCode };
+    let { error } = await supabase.from('rma_claims').insert([rmaPayload]);
+    if (error && rmaPayload.user_id && (error.message || '').toLowerCase().includes('user_id')) {
+      const { user_id, ...fallbackPayload } = rmaPayload;
+      const retry = await supabase.from('rma_claims').insert([fallbackPayload]);
+      error = retry.error;
+    }
     if (error) throw error;
   },
 

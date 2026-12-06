@@ -21,11 +21,22 @@ import {
   X,
   ArrowUpRight,
   Download,
-  RotateCcw
+  RotateCcw,
+  UserCheck,
+  UserPlus,
+  User
 } from 'lucide-react';
-import { supabase, isSupabaseConfigured } from './lib/supabaseClient';
+import { isSupabaseConfigured } from './lib/supabaseClient';
 import { dbService } from './lib/dataService';
+import { authService } from './lib/authService';
 import { CATEGORIES, ORDER_STATUSES } from './lib/seedData';
+import {
+  UserLoginView,
+  UserRegisterView,
+  VerifyAccountView,
+  AdminLoginView
+} from './components/AuthViews';
+import { UserAccountView } from './components/UserAccountView';
 
 const formatIDR = (num) =>
   new Intl.NumberFormat('id-ID', {
@@ -42,15 +53,19 @@ const STATUS_BADGE = {
   Dibatalkan: 'bg-rose-50 text-rose-800 border-rose-200'
 };
 
-export default function App() {
-  const [mode, setMode] = useState('admin'); // 'admin' | 'storefront'
-  const [session, setSession] = useState(null);
-  const [demoAdmin, setDemoAdmin] = useState(false);
+function normalizeRoutePath(pathname) {
+  const clean = (pathname || '/').replace(/\/+$/, '') || '/';
+  const valid = new Set(['/', '/login', '/register', '/verify', '/account', '/admin', '/admin/login']);
+  return valid.has(clean) ? clean : '/';
+}
 
-  const [email, setEmail] = useState('admin@fwparts.id');
-  const [password, setPassword] = useState('admin123');
-  const [authError, setAuthError] = useState('');
-  const [authLoading, setAuthLoading] = useState(false);
+export default function App() {
+  const [routePath, setRoutePath] = useState(() => normalizeRoutePath(window.location.pathname));
+  const [authSession, setAuthSession] = useState(null);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [pendingVerifyEmail, setPendingVerifyEmail] = useState('');
+  const [pendingDemoCode, setPendingDemoCode] = useState('');
+  const [verificationNotice, setVerificationNotice] = useState(null);
 
   const [activeTab, setActiveTab] = useState('dashboard');
   const [loading, setLoading] = useState(true);
@@ -147,51 +162,95 @@ export default function App() {
     }
   };
 
-  useEffect(() => {
-    loadData();
-    if (isSupabaseConfigured) {
-      supabase.auth.getSession().then(({ data }) => {
-        setSession(data.session);
-      });
-      const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-        setSession(nextSession);
-      });
-      return () => listener.subscription.unsubscribe();
+  const navigate = (nextPath) => {
+    const normalized = normalizeRoutePath(nextPath);
+    if (window.location.pathname !== normalized) {
+      window.history.pushState({}, '', normalized);
     }
-  }, []);
-
-  const isAuthenticated = Boolean(session) || demoAdmin;
-
-  const handleLogin = async (e) => {
-    e.preventDefault();
-    setAuthError('');
-    setAuthLoading(true);
-    try {
-      if (isSupabaseConfigured) {
-        const { error } = await supabase.auth.signInWithPassword({ email, password });
-        if (error) throw error;
-        notify('Berhasil masuk ke panel admin Supabase');
-      } else {
-        if (email === 'admin@fwparts.id' && password === 'admin123') {
-          setDemoAdmin(true);
-          notify('Masuk dalam mode preview lokal');
-        } else {
-          throw new Error('Gunakan akun default admin@fwparts.id / admin123 untuk mode lokal.');
-        }
-      }
-    } catch (err) {
-      setAuthError(err.message);
-    } finally {
-      setAuthLoading(false);
-    }
+    setRoutePath(normalized);
+    window.scrollTo({ top: 0, behavior: 'auto' });
   };
 
-  const handleLogout = async () => {
-    if (isSupabaseConfigured) {
-      await supabase.auth.signOut();
+  useEffect(() => {
+    const onPopState = () => {
+      setRoutePath(normalizeRoutePath(window.location.pathname));
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setCheckoutOpen(false);
+        setProductModalOpen(false);
+        setCustomerModalOpen(false);
+        setInvoiceOrder(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    loadData();
+
+    async function initAuth() {
+      try {
+        const redirectResult = await authService.handleVerificationRedirect();
+        if (!active) return;
+        if (redirectResult) {
+          setVerificationNotice(redirectResult);
+          if (redirectResult.status === 'verified' && redirectResult.session) {
+            setAuthSession(redirectResult.session);
+            if (window.location.pathname !== '/verify') {
+              window.history.replaceState({}, '', '/verify');
+            }
+            setRoutePath('/verify');
+          } else if (redirectResult.status === 'error') {
+            setRoutePath('/verify');
+          }
+        } else {
+          const current = await authService.getCurrentSession();
+          if (active) setAuthSession(current);
+        }
+      } finally {
+        if (active) setAuthChecking(false);
+      }
     }
-    setDemoAdmin(false);
-    setSession(null);
+
+    initAuth();
+    const unsubscribe = authService.subscribe((nextAuth) => {
+      if (active) setAuthSession(nextAuth);
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (authSession?.role === 'user' && checkoutOpen) {
+      setCheckoutForm((prev) => ({
+        customer_name: prev.customer_name || authSession.profile.full_name || '',
+        customer_phone: prev.customer_phone || authSession.profile.phone || '',
+        shipping_address: prev.shipping_address || authSession.profile.address || ''
+      }));
+    }
+  }, [authSession, checkoutOpen]);
+
+  const handleLogout = async () => {
+    const prevRole = authSession?.role;
+    await authService.logout();
+    setAuthSession(null);
+    notify('Anda telah keluar dari akun');
+    if (prevRole === 'admin') {
+      navigate('/admin/login');
+    } else {
+      navigate('/');
+    }
   };
 
   // Metrik KPI Dashboard
@@ -428,6 +487,7 @@ export default function App() {
     try {
       const created = await dbService.createOrder(
         {
+          user_id: authSession?.role === 'user' ? authSession.user.id : null,
           customer_name: checkoutForm.customer_name,
           customer_phone: checkoutForm.customer_phone,
           shipping_address: checkoutForm.shipping_address,
@@ -449,10 +509,267 @@ export default function App() {
     }
   };
 
+  const toastElement = toast ? (
+    <div
+      role="status"
+      className={`no-print fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-lg border px-4 py-3 text-sm font-medium shadow-sm ${
+        toast.type === 'error'
+          ? 'border-rose-200 bg-rose-50 text-rose-900'
+          : 'border-emerald-200 bg-emerald-50 text-emerald-900'
+      }`}
+    >
+      {toast.type === 'error' ? (
+        <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+      ) : (
+        <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+      )}
+      {toast.msg}
+    </div>
+  ) : null;
+
+  const invoiceModalElement = invoiceOrder ? (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Faktur Transaksi"
+        className="w-full max-w-md rounded-xl bg-white p-6"
+      >
+        <div className="border-b border-slate-200 pb-4 text-center">
+          <h3 className="text-lg font-bold text-slate-900">{settings.store_name}</h3>
+          <p className="text-xs text-slate-600">{settings.address}</p>
+          <p className="text-xs text-slate-600">WA: {settings.whatsapp}</p>
+        </div>
+        <div className="my-4 space-y-1 text-xs">
+          <div className="flex justify-between">
+            <span className="text-slate-600">No. Nota:</span>
+            <span className="font-mono font-bold text-slate-900">{invoiceOrder.order_code}</span>
+          </div>
+          <div className="flex justify-between">
+            <span className="text-slate-600">Tanggal:</span>
+            <span className="text-slate-900">
+              {new Date(invoiceOrder.created_at).toLocaleString('id-ID')}
+            </span>
+          </div>
+          <div className="flex justify-between">
+            <span className="text-slate-600">Pelanggan:</span>
+            <span className="font-semibold text-slate-900">{invoiceOrder.customer_name}</span>
+          </div>
+        </div>
+        <div className="border-y border-slate-200 py-3">
+          {(invoiceOrder.items || []).map((it, idx) => (
+            <div key={idx} className="mb-1.5 flex justify-between text-xs">
+              <span>
+                {it.product_name} ({it.qty}x)
+              </span>
+              <span className="font-semibold">{formatIDR(it.subtotal)}</span>
+            </div>
+          ))}
+        </div>
+        <div className="mt-3 flex justify-between text-sm font-bold">
+          <span>Total Bayar</span>
+          <span>{formatIDR(invoiceOrder.total_amount)}</span>
+        </div>
+        <div className="no-print mt-6 flex gap-2">
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 text-sm font-semibold text-white hover:bg-slate-800"
+          >
+            <Printer className="h-4 w-4" aria-hidden="true" />
+            Cetak Nota
+          </button>
+          <button
+            type="button"
+            onClick={() => setInvoiceOrder(null)}
+            className="min-h-[44px] rounded-lg border border-slate-300 px-4 text-sm font-medium text-slate-800 hover:bg-slate-100"
+          >
+            Tutup
+          </button>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
+  if (authChecking) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4 text-sm font-medium text-slate-700">
+        Memuat sesi akun FW Parts...
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // TAMPILAN AUTENTIKASI TERPISAH (USER LOGIN, REGISTER, VERIFIKASI, ADMIN)
+  // =========================================================================
+  if (routePath === '/login') {
+    if (authSession?.role === 'user') {
+      return (
+        <>
+          <UserAccountView
+            authSession={authSession}
+            orders={orders}
+            rmas={rmas}
+            statusBadge={STATUS_BADGE}
+            formatIDR={formatIDR}
+            onNavigate={navigate}
+            onProfileUpdated={setAuthSession}
+            onDataReload={loadData}
+            onSelectInvoice={setInvoiceOrder}
+            onLogout={handleLogout}
+            notify={notify}
+          />
+          {invoiceModalElement}
+          {toastElement}
+        </>
+      );
+    }
+
+    return (
+      <>
+        <UserLoginView
+          onNavigate={navigate}
+          onLoginSuccess={(sessionData) => {
+            setAuthSession(sessionData);
+            navigate('/account');
+          }}
+          onNeedsVerification={(unverified) => {
+            setPendingVerifyEmail(unverified);
+            setPendingDemoCode(authService.getLocalPendingVerificationCode(unverified) || '');
+            setVerificationNotice(null);
+            navigate('/verify');
+          }}
+          currentAuth={authSession}
+          onLogout={handleLogout}
+          notify={notify}
+        />
+        {toastElement}
+      </>
+    );
+  }
+
+  if (routePath === '/register') {
+    return (
+      <>
+        <UserRegisterView
+          onNavigate={navigate}
+          onRegistered={({ email, demoCode, autoVerifiedSession }) => {
+            if (autoVerifiedSession) {
+              setAuthSession(autoVerifiedSession);
+              navigate('/account');
+              return;
+            }
+            setPendingVerifyEmail(email);
+            setPendingDemoCode(demoCode || '');
+            setVerificationNotice(null);
+            navigate('/verify');
+          }}
+          notify={notify}
+        />
+        {toastElement}
+      </>
+    );
+  }
+
+  if (routePath === '/verify') {
+    return (
+      <>
+        <VerifyAccountView
+          pendingEmail={pendingVerifyEmail}
+          initialDemoCode={pendingDemoCode}
+          verificationNotice={verificationNotice}
+          onNavigate={(target) => {
+            setVerificationNotice(null);
+            navigate(target);
+          }}
+          onVerifiedSuccess={(verifiedSession) => {
+            setVerificationNotice(null);
+            if (verifiedSession) {
+              setAuthSession(verifiedSession);
+              navigate('/account');
+            } else {
+              navigate('/login');
+            }
+          }}
+          notify={notify}
+        />
+        {toastElement}
+      </>
+    );
+  }
+
+  if (routePath === '/account') {
+    if (!authSession || authSession.role !== 'user') {
+      return (
+        <>
+          <UserLoginView
+            onNavigate={navigate}
+            onLoginSuccess={(sessionData) => {
+              setAuthSession(sessionData);
+              navigate('/account');
+            }}
+            onNeedsVerification={(unverified) => {
+              setPendingVerifyEmail(unverified);
+              setPendingDemoCode(authService.getLocalPendingVerificationCode(unverified) || '');
+              setVerificationNotice(null);
+              navigate('/verify');
+            }}
+            currentAuth={authSession}
+            onLogout={handleLogout}
+            notify={notify}
+          />
+          {toastElement}
+        </>
+      );
+    }
+
+    return (
+      <>
+        <UserAccountView
+          authSession={authSession}
+          orders={orders}
+          rmas={rmas}
+          statusBadge={STATUS_BADGE}
+          formatIDR={formatIDR}
+          onNavigate={navigate}
+          onProfileUpdated={setAuthSession}
+          onDataReload={loadData}
+          onSelectInvoice={setInvoiceOrder}
+          onLogout={handleLogout}
+          notify={notify}
+        />
+        {invoiceModalElement}
+        {toastElement}
+      </>
+    );
+  }
+
+  if (routePath === '/admin/login' || (routePath === '/admin' && authSession?.role !== 'admin')) {
+    if (routePath === '/admin/login' && authSession?.role === 'admin') {
+      // Sudah login admin: langsung buka panel admin
+    } else {
+      return (
+        <>
+          <AdminLoginView
+            onNavigate={navigate}
+            onAdminLoginSuccess={(sessionData) => {
+              setAuthSession(sessionData);
+              navigate('/admin');
+            }}
+            currentAuth={authSession}
+            onLogout={handleLogout}
+            notify={notify}
+          />
+          {toastElement}
+        </>
+      );
+    }
+  }
+
   // =========================================================================
   // TAMPILAN 1: STOREFRONT KATALOG PELANGGAN & TEKNISI
   // =========================================================================
-  if (mode === 'storefront') {
+  if (routePath !== '/admin' && routePath !== '/admin/login') {
     const visibleStoreProducts = products.filter((p) => {
       const matchCat = storeCat === 'Semua' || p.category === storeCat;
       const q = storeQuery.toLowerCase();
@@ -465,6 +782,7 @@ export default function App() {
 
     return (
       <div className="min-h-screen bg-slate-50 text-slate-900">
+        {toastElement}
         <header className="sticky top-0 z-30 border-b border-slate-200 bg-white">
           <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-4 sm:px-6">
             <div>
@@ -473,21 +791,82 @@ export default function App() {
               </span>
               <p className="text-xs text-slate-600">{settings.tagline}</p>
             </div>
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2 sm:gap-3">
               <button
+                type="button"
                 onClick={() => setCheckoutOpen(true)}
                 className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-sm font-medium text-white hover:bg-blue-800"
               >
-                <ShoppingCart className="h-4 w-4" />
+                <ShoppingCart className="h-4 w-4" aria-hidden="true" />
                 Keranjang ({storeCart.reduce((a, b) => a + b.qty, 0)})
               </button>
-              <button
-                onClick={() => setMode('admin')}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100"
-              >
-                <ShieldCheck className="h-4 w-4" />
-                Masuk Panel Admin
-              </button>
+
+              {authSession?.role === 'user' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/account')}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2 text-sm font-semibold text-blue-900 hover:bg-blue-100"
+                  >
+                    <User className="h-4 w-4" aria-hidden="true" />
+                    {authSession.profile.full_name || 'Akun Saya'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100"
+                  >
+                    <LogOut className="h-4 w-4" aria-hidden="true" />
+                    Keluar
+                  </button>
+                </>
+              ) : authSession?.role === 'admin' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/admin')}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100"
+                  >
+                    <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                    Panel Admin
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm font-medium text-rose-800 hover:bg-rose-100"
+                  >
+                    <LogOut className="h-4 w-4" aria-hidden="true" />
+                    Keluar
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/login')}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100"
+                  >
+                    <UserCheck className="h-4 w-4" aria-hidden="true" />
+                    Masuk User
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/register')}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2 text-sm font-semibold text-blue-800 hover:bg-blue-100"
+                  >
+                    <UserPlus className="h-4 w-4" aria-hidden="true" />
+                    Buat Akun
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/admin/login')}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-slate-900 px-3.5 py-2 text-sm font-medium text-white hover:bg-slate-800"
+                  >
+                    <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                    Admin
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </header>
@@ -660,6 +1039,21 @@ export default function App() {
                 </p>
               ) : (
                 <form onSubmit={handleStoreCheckout} className="space-y-4">
+                  {!authSession && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-200 bg-blue-50 p-3 text-xs text-blue-900">
+                      <span>Masuk ke akun user agar riwayat pesanan tersimpan otomatis.</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCheckoutOpen(false);
+                          navigate('/login');
+                        }}
+                        className="font-semibold text-blue-700 underline"
+                      >
+                        Masuk User
+                      </button>
+                    </div>
+                  )}
                   <div className="max-h-44 space-y-2 overflow-y-auto border-b border-slate-200 pb-3">
                     {storeCart.map((it) => (
                       <div key={it.product_id} className="flex justify-between text-sm">
@@ -732,75 +1126,6 @@ export default function App() {
   }
 
   // =========================================================================
-  // TAMPILAN 2: GERBANG LOGIN ADMIN (SUPABASE AUTH)
-  // =========================================================================
-  if (!isAuthenticated) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-900 px-4">
-        <div className="w-full max-w-md rounded-xl border border-slate-800 bg-white p-8">
-          <div className="mb-6">
-            <span className="inline-block rounded bg-blue-50 px-2.5 py-1 text-xs font-semibold text-blue-800">
-              {isSupabaseConfigured ? 'Terhubung ke Supabase Cloud' : 'Mode Preview Lokal'}
-            </span>
-            <h1 className="mt-3 text-2xl font-bold text-slate-900">Login Admin FW Parts</h1>
-            <p className="mt-1 text-sm text-slate-600">
-              Masuk untuk mengelola stok sparepart, transaksi kasir, dan laporan penjualan.
-            </p>
-          </div>
-
-          {authError && (
-            <div className="mb-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
-              {authError}
-            </div>
-          )}
-
-          <form onSubmit={handleLogin} className="space-y-4">
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-slate-700">
-                Email Administrator
-              </label>
-              <input
-                type="email"
-                required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="min-h-[44px] w-full rounded-lg border border-slate-300 px-3 text-sm focus:border-blue-600 focus:outline-none"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-slate-700">Kata Sandi</label>
-              <input
-                type="password"
-                required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="min-h-[44px] w-full rounded-lg border border-slate-300 px-3 text-sm focus:border-blue-600 focus:outline-none"
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={authLoading}
-              className="min-h-[44px] w-full rounded-lg bg-blue-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-800"
-            >
-              {authLoading ? 'Memverifikasi...' : 'Masuk ke Dashboard Admin'}
-            </button>
-          </form>
-
-          <div className="mt-6 border-t border-slate-200 pt-4 text-center">
-            <button
-              onClick={() => setMode('storefront')}
-              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 text-sm font-medium text-slate-700 hover:text-blue-700"
-            >
-              <Store className="h-4 w-4" />
-              Buka Halaman Katalog Pelanggan
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // =========================================================================
   // TAMPILAN 3: DASHBOARD ADMIN COMMAND CENTER
   // =========================================================================
   const navItems = [
@@ -814,23 +1139,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
-      {/* Toast Notifikasi */}
-      {toast && (
-        <div
-          className={`fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-lg border px-4 py-3 text-sm font-medium shadow-sm ${
-            toast.type === 'error'
-              ? 'border-rose-200 bg-rose-50 text-rose-900'
-              : 'border-emerald-200 bg-emerald-50 text-emerald-900'
-          }`}
-        >
-          {toast.type === 'error' ? (
-            <AlertTriangle className="h-4 w-4" />
-          ) : (
-            <CheckCircle2 className="h-4 w-4" />
-          )}
-          {toast.msg}
-        </div>
-      )}
+      {toastElement}
 
       {/* Top Operational Bar */}
       <header className="no-print sticky top-0 z-30 border-b border-slate-200 bg-slate-900 text-white">
@@ -858,10 +1167,11 @@ export default function App() {
 
           <div className="flex items-center gap-2">
             <button
-              onClick={() => setMode('storefront')}
+              type="button"
+              onClick={() => navigate('/')}
               className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-700"
             >
-              <Store className="h-3.5 w-3.5" />
+              <Store className="h-3.5 w-3.5" aria-hidden="true" />
               Lihat Toko Online
             </button>
             <button
@@ -1855,63 +2165,7 @@ export default function App() {
         </div>
       )}
 
-      {/* =================================================================
-          MODAL CETAK FAKTUR / NOTA TRANSAKSI
-         ================================================================= */}
-      {invoiceOrder && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="w-full max-w-md rounded-xl bg-white p-6">
-            <div className="border-b border-slate-200 pb-4 text-center">
-              <h3 className="text-lg font-bold text-slate-900">{settings.store_name}</h3>
-              <p className="text-xs text-slate-600">{settings.address}</p>
-              <p className="text-xs text-slate-600">WA: {settings.whatsapp}</p>
-            </div>
-            <div className="my-4 space-y-1 text-xs">
-              <div className="flex justify-between">
-                <span className="text-slate-500">No. Nota:</span>
-                <span className="font-mono font-bold">{invoiceOrder.order_code}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">Tanggal:</span>
-                <span>{new Date(invoiceOrder.created_at).toLocaleString('id-ID')}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">Pelanggan:</span>
-                <span className="font-semibold">{invoiceOrder.customer_name}</span>
-              </div>
-            </div>
-            <div className="border-y border-slate-200 py-3">
-              {(invoiceOrder.items || []).map((it, idx) => (
-                <div key={idx} className="mb-1.5 flex justify-between text-xs">
-                  <span>
-                    {it.product_name} ({it.qty}x)
-                  </span>
-                  <span className="font-semibold">{formatIDR(it.subtotal)}</span>
-                </div>
-              ))}
-            </div>
-            <div className="mt-3 flex justify-between text-sm font-bold">
-              <span>Total Bayar</span>
-              <span>{formatIDR(invoiceOrder.total_amount)}</span>
-            </div>
-            <div className="no-print mt-6 flex gap-2">
-              <button
-                onClick={() => window.print()}
-                className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 text-sm font-semibold text-white"
-              >
-                <Printer className="h-4 w-4" />
-                Cetak Nota
-              </button>
-              <button
-                onClick={() => setInvoiceOrder(null)}
-                className="min-h-[44px] rounded-lg border border-slate-300 px-4 text-sm font-medium"
-              >
-                Tutup
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {invoiceModalElement}
     </div>
   );
 }
